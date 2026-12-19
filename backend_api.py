@@ -5,7 +5,9 @@ Handles mosaic generation, user uploads, order management, and print integration
 
 import os
 import json
+import time
 import uuid
+import mimetypes
 from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Tuple, Optional
@@ -46,6 +48,10 @@ class Config:
     
     STRIPE_PUBLIC_KEY = os.environ.get('STRIPE_PUBLIC_KEY')
     STRIPE_SECRET_KEY = os.environ.get('STRIPE_SECRET_KEY')
+
+    # Public base URL of this API (e.g. https://api.example.com), used to build
+    # absolute image URLs that external services like Printful must fetch.
+    PUBLIC_BASE_URL = os.environ.get('PUBLIC_BASE_URL')
     
     # Session config
     PERMANENT_SESSION_LIFETIME = timedelta(days=30)
@@ -230,10 +236,12 @@ class Order(db.Model):
             'id': self.id,
             'mosaic_id': self.mosaic_id,
             'status': self.status,
+            'payment_status': self.payment_status,
             'subtotal': self.subtotal,
             'tax': self.tax,
             'shipping': self.shipping,
             'total': self.total,
+            'shipping_address': self.shipping_address,
             'created_at': self.created_at.isoformat(),
             'items': [item.to_dict() for item in self.items],
         }
@@ -481,6 +489,25 @@ def download_mosaic(mosaic_id):
         return jsonify({'error': f'Download failed: {str(e)}'}), 500
 
 
+@app.route('/api/mosaic/<mosaic_id>/image', methods=['GET'])
+def mosaic_image(mosaic_id):
+    """Serve the raw mosaic image inline.
+
+    Unauthenticated on purpose: print-fulfillment partners (Printful) fetch the
+    print file from this URL. Mosaic IDs are unguessable UUID4s.
+    """
+    mosaic = Mosaic.query.get(mosaic_id)
+
+    if not mosaic:
+        return jsonify({'error': 'Mosaic not found'}), 404
+
+    if not os.path.exists(mosaic.mosaic_image_path):
+        return jsonify({'error': 'Image file not found'}), 404
+
+    mime = mimetypes.guess_type(mosaic.mosaic_image_path)[0] or 'image/jpeg'
+    return send_file(mosaic.mosaic_image_path, mimetype=mime)
+
+
 @app.route('/api/mosaic', methods=['GET'])
 @login_required
 def list_mosaics():
@@ -597,7 +624,17 @@ def create_order():
     mosaic = Mosaic.query.get(data['mosaic_id'])
     if not mosaic:
         return jsonify({'error': 'Mosaic not found'}), 404
-    
+
+    if mosaic.user_id != current_user.id:
+        return jsonify({'error': 'Unauthorized'}), 403
+
+    # Shipping address is required so fulfillment (Printful) has somewhere to ship.
+    shipping_address = data.get('shipping_address') or {}
+    required_address_fields = ['name', 'address1', 'city', 'state', 'country', 'zip']
+    missing = [f for f in required_address_fields if not str(shipping_address.get(f, '')).strip()]
+    if missing:
+        return jsonify({'error': f'Missing shipping address fields: {", ".join(missing)}'}), 400
+
     try:
         order_id = str(uuid.uuid4())
         subtotal = 0
@@ -635,6 +672,7 @@ def create_order():
             tax=tax,
             shipping=shipping,
             total=total,
+            shipping_address=shipping_address,
             payment_status='pending'
         )
         
@@ -770,63 +808,103 @@ def handle_stripe_webhook():
 # PRINTFUL INTEGRATION
 # ============================================================================
 
-def send_to_printful(order: Order):
-    """Send order to Printful for fulfillment."""
+def send_to_printful(order: Order, max_retries: int = 3):
+    """Send an order to Printful for fulfillment.
+
+    Printful fetches the print file from a public URL, so this needs
+    PUBLIC_BASE_URL configured to point at this API. On unrecoverable failure
+    the order is marked 'fulfillment_failed' so it can be retried out of band.
+    """
     if not app.config['PRINTFUL_API_KEY']:
-        print("Warning: Printful API key not configured")
+        app.logger.warning("Printful API key not configured; skipping fulfillment for order %s", order.id)
         return
-    
+
+    base_url = app.config.get('PUBLIC_BASE_URL')
+    if not base_url:
+        app.logger.error("PUBLIC_BASE_URL not set; Printful cannot fetch the mosaic image for order %s", order.id)
+        order.status = 'fulfillment_failed'
+        return
+
+    if not order.shipping_address:
+        app.logger.error("Order %s has no shipping address; cannot fulfill", order.id)
+        order.status = 'fulfillment_failed'
+        return
+
+    addr = order.shipping_address
+    image_url = f"{base_url.rstrip('/')}/api/mosaic/{order.mosaic_id}/image"
+
+    order_data = {
+        'recipient': {
+            'name': order.customer.username,
+            'email': order.customer.email,
+            'address1': addr.get('address1'),
+            'address2': addr.get('address2'),
+            'city': addr.get('city'),
+            'state_code': addr.get('state'),
+            'country_code': addr.get('country'),
+            'zip': addr.get('zip'),
+        },
+        'items': [],
+    }
+
+    for item in order.items:
+        if not item.product.printful_product_id:
+            app.logger.error(
+                "Product %s has no printful_product_id; cannot fulfill order %s",
+                item.product_id, order.id,
+            )
+            order.status = 'fulfillment_failed'
+            return
+        order_data['items'].append({
+            'variant_id': item.product.printful_product_id,
+            'quantity': item.quantity,
+            'files': [{'url': image_url}],
+            'options': item.options or {},
+        })
+
     headers = {
         'Authorization': f'Bearer {app.config["PRINTFUL_API_KEY"]}',
-        'Content-Type': 'application/json'
+        'Content-Type': 'application/json',
     }
-    
-    # Get mosaic image for upload
-    mosaic = order.mosaic
-    
-    # Upload image to Printful
-    files = {'file': open(mosaic.mosaic_image_path, 'rb')}
-    
-    try:
-        # Create order in Printful
-        order_data = {
-            'recipient': {
-                'name': order.customer.username,
-                'email': order.customer.email,
-                'address1': order.shipping_address.get('address1'),
-                'address2': order.shipping_address.get('address2'),
-                'city': order.shipping_address.get('city'),
-                'state_code': order.shipping_address.get('state'),
-                'country_code': order.shipping_address.get('country'),
-                'zip': order.shipping_address.get('zip')
-            },
-            'items': []
-        }
-        
-        # Add items to Printful order
-        for item in order.items:
-            order_data['items'].append({
-                'variant_id': item.product.printful_product_id,
-                'quantity': item.quantity,
-                'files': [{
-                    'url': f'/api/mosaic/{order.mosaic_id}/image'  # Your API serving the image
-                }],
-                'options': item.options
-            })
-        
-        response = requests.post(
-            f'{app.config["PRINTFUL_API_URL"]}/orders',
-            json=order_data,
-            headers=headers
-        )
-        
-        if response.status_code == 201:
-            printful_response = response.json()
-            order.printful_order_id = printful_response['result']['id']
-            print(f"Order {order.id} sent to Printful: {order.printful_order_id}")
-    
-    except Exception as e:
-        print(f"Error sending order to Printful: {e}")
+
+    last_error = None
+    for attempt in range(1, max_retries + 1):
+        try:
+            response = requests.post(
+                f'{app.config["PRINTFUL_API_URL"]}/orders',
+                json=order_data,
+                headers=headers,
+                timeout=30,
+            )
+            if response.status_code in (200, 201):
+                result = response.json().get('result', {})
+                order.printful_order_id = str(result.get('id'))
+                order.status = 'processing'
+                app.logger.info("Order %s sent to Printful: %s", order.id, order.printful_order_id)
+                return
+
+            last_error = f"HTTP {response.status_code}: {response.text[:500]}"
+            app.logger.warning(
+                "Printful order attempt %d/%d failed for order %s: %s",
+                attempt, max_retries, order.id, last_error,
+            )
+            if 400 <= response.status_code < 500:
+                break  # client error won't be fixed by retrying
+        except requests.RequestException as e:
+            last_error = str(e)
+            app.logger.warning(
+                "Printful order attempt %d/%d errored for order %s: %s",
+                attempt, max_retries, order.id, last_error,
+            )
+
+        if attempt < max_retries:
+            time.sleep(2 ** attempt)
+
+    order.status = 'fulfillment_failed'
+    app.logger.error(
+        "Order %s could not be sent to Printful after %d attempts: %s",
+        order.id, max_retries, last_error,
+    )
 
 
 # ============================================================================
@@ -881,6 +959,14 @@ def health_check():
     return jsonify({'status': 'healthy'}), 200
 
 
+@app.route('/api/config', methods=['GET'])
+def client_config():
+    """Public client configuration (safe to expose to the browser)."""
+    return jsonify({
+        'stripe_public_key': app.config.get('STRIPE_PUBLIC_KEY'),
+    }), 200
+
+
 @app.errorhandler(404)
 def not_found(error):
     return jsonify({'error': 'Not found'}), 404
@@ -928,4 +1014,4 @@ if __name__ == '__main__':
                 db.session.add(product)
             db.session.commit()
     
-    app.run(debug=True)
+    app.run(debug=os.environ.get('FLASK_ENV') != 'production')

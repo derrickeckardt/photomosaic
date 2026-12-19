@@ -18,26 +18,30 @@ webhook URL. Pick a domain before doing the CORS/ALLOWED_HOSTS item.
 
 ## P0 — Blocks launch
 
-- [ ] **No storefront exists on the frontend.** `backend_api.py` has full
-  product/order/checkout/Stripe endpoints, but `frontend_app.jsx` has no cart,
-  checkout, product-purchase page, or Stripe.js/Elements integration. There is
-  currently no way for a user to buy a print. Needs: product listing page,
-  cart state, shipping address form, Stripe Elements checkout, order
-  confirmation/history page.
-- [ ] **Printful fulfillment is broken.** `send_to_printful()`
-  (`backend_api.py:773-829`) opens the mosaic file (`files = {'file': open(...)}`,
-  line 788) but never attaches it to the request — it POSTs `json=order_data`
-  only, so the file handle is unused and leaked (never closed). It also points
-  Printful at `/api/mosaic/<id>/image`, a route that doesn't exist (only
-  `/download` exists). Paid orders will never actually get sent for printing.
-  Fix: upload the image to Printful (or a public URL Printful can fetch, e.g.
-  S3) correctly, and add error handling/retry + order-status update on failure.
-- [ ] **Debug mode is hardcoded on.** `app.run(debug=True)` (`backend_api.py:931`)
-  ignores `FLASK_ENV`/`DEBUG` env vars entirely. Running this as-is in
-  production exposes the Werkzeug interactive debugger (remote code execution
-  risk) and verbose tracebacks to end users. Fix: `app.run(debug=os.environ.get('FLASK_ENV') != 'production')`
-  or better, don't use the dev server at all — run via gunicorn per the
-  deployment guide, and drop `app.run()` from the production path entirely.
+- [x] **No storefront exists on the frontend.** *(done 2026-08-27)* Added to
+  `frontend_app.jsx`: a cart context (single-mosaic, since the backend creates
+  one order per mosaic), a Store page (`/api/products` listing with quantity +
+  add-to-cart), a Cart page with a shipping-address form, a Stripe
+  Elements/`PaymentElement` checkout page (`@stripe/stripe-js` +
+  `@stripe/react-stripe-js` added to `package.json`), and a My Orders history
+  page. Gallery cards now have working Download / Order Print actions and show
+  the mosaic thumbnail. New backend support: `GET /api/config` exposes the
+  Stripe publishable key; `create_order` now accepts and validates
+  `shipping_address` and enforces mosaic ownership.
+- [x] **Printful fulfillment is broken.** *(done 2026-08-27)* Rewrote
+  `send_to_printful()`: no more leaked file handle; builds an absolute image URL
+  from a new `PUBLIC_BASE_URL` config var pointing at the new public
+  `GET /api/mosaic/<id>/image` route (unauthenticated by design — IDs are
+  UUID4); retries transient failures (skips 4xx), logs via `app.logger`, and
+  marks the order `fulfillment_failed` on unrecoverable errors / missing
+  address / missing `printful_product_id`. **Still required before real
+  fulfillment:** set `PUBLIC_BASE_URL`, and populate
+  `PrintProduct.printful_product_id` for each product (all four seeded products
+  currently have it unset).
+- [x] **Debug mode is hardcoded on.** *(done 2026-08-27)* Now
+  `app.run(debug=os.environ.get('FLASK_ENV') != 'production')`. Production
+  should still run via gunicorn (the `if __name__ == '__main__'` guard means
+  `app.run()` is not on the gunicorn path).
 
 ## P1 — Security / must-fix before real users or money
 

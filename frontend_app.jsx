@@ -1,44 +1,151 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, createContext, useContext } from 'react';
+import { loadStripe } from '@stripe/stripe-js';
+import { Elements, PaymentElement, useStripe, useElements } from '@stripe/react-stripe-js';
+
+// ============================================================================
+// API HELPER
+// ============================================================================
+
+async function api(path, options = {}) {
+  const opts = { credentials: 'same-origin', ...options };
+  if (opts.body && !(opts.body instanceof FormData)) {
+    opts.headers = { 'Content-Type': 'application/json', ...(opts.headers || {}) };
+    opts.body = JSON.stringify(opts.body);
+  }
+  const response = await fetch(path, opts);
+  const isJson = (response.headers.get('content-type') || '').includes('application/json');
+  const data = isJson ? await response.json() : null;
+  if (!response.ok) {
+    throw new Error((data && data.error) || `Request failed (${response.status})`);
+  }
+  return data;
+}
+
+const money = (n) => `$${Number(n || 0).toFixed(2)}`;
+
+// ============================================================================
+// CART CONTEXT
+// ============================================================================
+
+const CartContext = createContext(null);
+const useCart = () => useContext(CartContext);
+
+function CartProvider({ children }) {
+  const [items, setItems] = useState([]); // {mosaicId, mosaicTitle, productId, productName, unitPrice, quantity}
+
+  const addItem = (mosaic, product, quantity) => {
+    setItems((prev) => {
+      // Backend creates one order per mosaic, so the cart holds a single mosaic.
+      const differentMosaic = prev.length > 0 && prev[0].mosaicId !== mosaic.id;
+      const base = differentMosaic ? [] : prev;
+      const existing = base.find((i) => i.productId === product.id);
+      if (existing) {
+        return base.map((i) =>
+          i.productId === product.id ? { ...i, quantity: i.quantity + quantity } : i
+        );
+      }
+      return [
+        ...base,
+        {
+          mosaicId: mosaic.id,
+          mosaicTitle: mosaic.title,
+          productId: product.id,
+          productName: product.name,
+          unitPrice: product.retail_price,
+          quantity,
+        },
+      ];
+    });
+  };
+
+  const removeItem = (productId) =>
+    setItems((prev) => prev.filter((i) => i.productId !== productId));
+
+  const setQuantity = (productId, quantity) =>
+    setItems((prev) =>
+      prev
+        .map((i) => (i.productId === productId ? { ...i, quantity } : i))
+        .filter((i) => i.quantity > 0)
+    );
+
+  const clear = () => setItems([]);
+
+  const subtotal = items.reduce((sum, i) => sum + i.unitPrice * i.quantity, 0);
+  const count = items.reduce((sum, i) => sum + i.quantity, 0);
+  const mosaicId = items[0]?.mosaicId || null;
+  const mosaicTitle = items[0]?.mosaicTitle || null;
+
+  return (
+    <CartContext.Provider
+      value={{ items, addItem, removeItem, setQuantity, clear, subtotal, count, mosaicId, mosaicTitle }}
+    >
+      {children}
+    </CartContext.Provider>
+  );
+}
 
 // ============================================================================
 // MAIN APP COMPONENT
 // ============================================================================
 
 export default function MosaicApp() {
+  return (
+    <CartProvider>
+      <MosaicAppInner />
+    </CartProvider>
+  );
+}
+
+function MosaicAppInner() {
   const [currentPage, setCurrentPage] = useState('home');
   const [user, setUser] = useState(null);
-  const [mosaics, setMosaics] = useState([]);
-  const [loading, setLoading] = useState(false);
+  const [storeMosaic, setStoreMosaic] = useState(null);
+  const [checkout, setCheckout] = useState(null); // {order, clientSecret}
+  const [stripePromise, setStripePromise] = useState(null);
 
   useEffect(() => {
-    // Check if user is logged in
     checkAuth();
+    api('/api/config')
+      .then((cfg) => {
+        if (cfg.stripe_public_key) setStripePromise(loadStripe(cfg.stripe_public_key));
+      })
+      .catch(() => {});
   }, []);
 
   const checkAuth = async () => {
     try {
-      const response = await fetch('/api/auth/me');
-      if (response.ok) {
-        const data = await response.json();
-        setUser(data.user);
-      }
+      const data = await api('/api/auth/me');
+      setUser(data.user);
     } catch (error) {
-      console.error('Auth check failed:', error);
+      setUser(null);
     }
   };
 
+  const goToStore = (mosaic) => {
+    setStoreMosaic(mosaic);
+    setCurrentPage('store');
+  };
+
+  const nav = { currentPage, setCurrentPage, goToStore, setCheckout };
+
   return (
     <div className="app">
-      <Navigation user={user} setUser={setUser} currentPage={currentPage} setCurrentPage={setCurrentPage} />
-      
+      <Navigation user={user} setUser={setUser} {...nav} />
+
       <main className="main-content">
         {currentPage === 'home' && <HomePage user={user} setCurrentPage={setCurrentPage} />}
-        {currentPage === 'create' && user && <CreateMosaicPage setCurrentPage={setCurrentPage} user={user} />}
-        {currentPage === 'gallery' && user && <GalleryPage user={user} />}
+        {currentPage === 'create' && user && <CreateMosaicPage {...nav} user={user} />}
+        {currentPage === 'gallery' && user && <GalleryPage user={user} {...nav} />}
+        {currentPage === 'store' && user && <StorePage mosaic={storeMosaic} {...nav} />}
+        {currentPage === 'cart' && user && <CartPage {...nav} />}
+        {currentPage === 'checkout' && user && checkout && (
+          <CheckoutPage checkout={checkout} stripePromise={stripePromise} {...nav} />
+        )}
+        {currentPage === 'orders' && user && <OrdersPage {...nav} />}
         {currentPage === 'login' && <LoginPage setUser={setUser} setCurrentPage={setCurrentPage} />}
         {currentPage === 'signup' && <SignupPage setUser={setUser} setCurrentPage={setCurrentPage} />}
       </main>
-      
+
       <Footer />
     </div>
   );
@@ -49,6 +156,19 @@ export default function MosaicApp() {
 // ============================================================================
 
 function Navigation({ user, setUser, currentPage, setCurrentPage }) {
+  const cart = useCart();
+
+  const handleLogout = async () => {
+    try {
+      await api('/api/auth/logout', { method: 'POST' });
+    } catch (e) {
+      /* ignore */
+    }
+    cart.clear();
+    setUser(null);
+    setCurrentPage('home');
+  };
+
   return (
     <nav className="navbar">
       <div className="nav-container">
@@ -56,12 +176,12 @@ function Navigation({ user, setUser, currentPage, setCurrentPage }) {
           <span className="logo-icon">🎨</span>
           <h1>MosaicStudio</h1>
         </div>
-        
+
         <div className="nav-menu">
           <button className="nav-link" onClick={() => setCurrentPage('home')}>
             Home
           </button>
-          
+
           {user ? (
             <>
               <button className="nav-link" onClick={() => setCurrentPage('create')}>
@@ -70,11 +190,13 @@ function Navigation({ user, setUser, currentPage, setCurrentPage }) {
               <button className="nav-link" onClick={() => setCurrentPage('gallery')}>
                 My Mosaics
               </button>
-              <button className="nav-link logout" onClick={() => {
-                fetch('/api/auth/logout', { method: 'POST' });
-                setUser(null);
-                setCurrentPage('home');
-              }}>
+              <button className="nav-link" onClick={() => setCurrentPage('orders')}>
+                My Orders
+              </button>
+              <button className="nav-link cart-link" onClick={() => setCurrentPage('cart')}>
+                Cart{cart.count > 0 ? ` (${cart.count})` : ''}
+              </button>
+              <button className="nav-link logout" onClick={handleLogout}>
                 Logout
               </button>
             </>
@@ -119,7 +241,7 @@ function HomePage({ user, setCurrentPage }) {
             <button className="btn btn-secondary" onClick={() => document.querySelector('.features').scrollIntoView({ behavior: 'smooth' })}>Learn More</button>
           </div>
         </div>
-        
+
         <div className="hero-visual">
           <div className="mosaic-preview">
             <div className="preview-grid">
@@ -133,24 +255,24 @@ function HomePage({ user, setCurrentPage }) {
 
       <section className="features">
         <h2 className="section-title">How It Works</h2>
-        
+
         <div className="features-grid">
-          <FeatureCard 
+          <FeatureCard
             icon="📤"
             title="Upload"
             description="Upload your target image and tile photos"
           />
-          <FeatureCard 
+          <FeatureCard
             icon="✨"
             title="Generate"
             description="Our AI creates a beautiful mosaic instantly"
           />
-          <FeatureCard 
+          <FeatureCard
             icon="🖨️"
             title="Print"
             description="Order high-quality prints, canvases, or framed art"
           />
-          <FeatureCard 
+          <FeatureCard
             icon="🚚"
             title="Deliver"
             description="Fast shipping to your doorstep"
@@ -160,21 +282,21 @@ function HomePage({ user, setCurrentPage }) {
 
       <section className="product-showcase">
         <h2 className="section-title">Available Products</h2>
-        
+
         <div className="products-grid">
-          <ProductShowcase 
+          <ProductShowcase
             category="Posters"
             sizes={['18×24"', '24×36"', '36×48"']}
             price="$24.99+"
             icon="🖼️"
           />
-          <ProductShowcase 
+          <ProductShowcase
             category="Canvas"
             sizes={['12×16"', '16×20"', '20×24"']}
             price="$39.99+"
             icon="🎨"
           />
-          <ProductShowcase 
+          <ProductShowcase
             category="Framed"
             sizes={['11×14"', '16×20"']}
             price="$49.99+"
@@ -185,17 +307,17 @@ function HomePage({ user, setCurrentPage }) {
 
       <section className="testimonials">
         <h2 className="section-title">Loved By Creators</h2>
-        
+
         <div className="testimonials-grid">
-          <Testimonial 
+          <Testimonial
             text="These mosaics are absolutely stunning! The quality is incredible."
             author="Sarah M."
           />
-          <Testimonial 
+          <Testimonial
             text="Best way to turn my family photos into wall art. Highly recommend!"
             author="James P."
           />
-          <Testimonial 
+          <Testimonial
             text="The framed option is gorgeous. Makes a perfect gift!"
             author="Emma K."
           />
@@ -242,7 +364,7 @@ function Testimonial({ text, author }) {
 // CREATE MOSAIC PAGE
 // ============================================================================
 
-function CreateMosaicPage({ setCurrentPage, user }) {
+function CreateMosaicPage({ setCurrentPage, goToStore, user }) {
   const [targetImage, setTargetImage] = useState(null);
   const [tileImages, setTileImages] = useState([]);
   const [title, setTitle] = useState('My Mosaic');
@@ -262,7 +384,7 @@ function CreateMosaicPage({ setCurrentPage, user }) {
 
   const handleSubmit = async (e) => {
     e.preventDefault();
-    
+
     if (!targetImage || tileImages.length === 0) {
       setError('Please select a target image and tile images');
       return;
@@ -280,19 +402,8 @@ function CreateMosaicPage({ setCurrentPage, user }) {
       formData.append('height', height);
       formData.append('tile_size', tileSize);
 
-      const response = await fetch('/api/mosaic/create', {
-        method: 'POST',
-        body: formData
-      });
-
-      if (!response.ok) {
-        const data = await response.json();
-        throw new Error(data.error || 'Failed to create mosaic');
-      }
-
-      const data = await response.json();
-      // Redirect to order page
-      setCurrentPage('order');
+      const data = await api('/api/mosaic/create', { method: 'POST', body: formData });
+      goToStore(data.mosaic);
     } catch (err) {
       setError(err.message);
     } finally {
@@ -308,7 +419,7 @@ function CreateMosaicPage({ setCurrentPage, user }) {
         <form className="mosaic-form" onSubmit={handleSubmit}>
           <div className="form-section">
             <h3>Basic Information</h3>
-            
+
             <div className="form-group">
               <label htmlFor="title">Mosaic Title</label>
               <input
@@ -323,7 +434,7 @@ function CreateMosaicPage({ setCurrentPage, user }) {
 
           <div className="form-section">
             <h3>Images</h3>
-            
+
             <div className="form-group">
               <label htmlFor="target">Target Image (the image you want to recreate)</label>
               <div className="file-input-wrapper">
@@ -368,7 +479,7 @@ function CreateMosaicPage({ setCurrentPage, user }) {
 
           <div className="form-section">
             <h3>Settings</h3>
-            
+
             <div className="settings-grid">
               <div className="form-group">
                 <label htmlFor="width">Width (pixels)</label>
@@ -422,7 +533,7 @@ function CreateMosaicPage({ setCurrentPage, user }) {
 // GALLERY PAGE
 // ============================================================================
 
-function GalleryPage({ user }) {
+function GalleryPage({ user, goToStore }) {
   const [mosaics, setMosaics] = useState([]);
   const [loading, setLoading] = useState(true);
 
@@ -432,11 +543,8 @@ function GalleryPage({ user }) {
 
   const fetchMosaics = async () => {
     try {
-      const response = await fetch('/api/mosaic');
-      if (response.ok) {
-        const data = await response.json();
-        setMosaics(data.mosaics);
-      }
+      const data = await api('/api/mosaic');
+      setMosaics(data.mosaics);
     } catch (error) {
       console.error('Failed to fetch mosaics:', error);
     } finally {
@@ -459,7 +567,7 @@ function GalleryPage({ user }) {
         ) : (
           <div className="mosaics-grid">
             {mosaics.map(mosaic => (
-              <MosaicCard key={mosaic.id} mosaic={mosaic} />
+              <MosaicCard key={mosaic.id} mosaic={mosaic} goToStore={goToStore} />
             ))}
           </div>
         )}
@@ -468,22 +576,426 @@ function GalleryPage({ user }) {
   );
 }
 
-function MosaicCard({ mosaic }) {
+function MosaicCard({ mosaic, goToStore }) {
   return (
     <div className="mosaic-card">
       <div className="mosaic-thumbnail">
-        <div className="placeholder"></div>
+        <img
+          src={`/api/mosaic/${mosaic.id}/image`}
+          alt={mosaic.title}
+          loading="lazy"
+          onError={(e) => { e.target.style.display = 'none'; }}
+        />
       </div>
       <div className="mosaic-info">
         <h3>{mosaic.title}</h3>
         <p className="mosaic-date">{new Date(mosaic.created_at).toLocaleDateString()}</p>
         <p className="mosaic-size">{mosaic.width}×{mosaic.height}</p>
-        
+
         <div className="mosaic-actions">
-          <button className="btn btn-small">Download</button>
-          <button className="btn btn-small">Order</button>
-          <button className="btn btn-small">Share</button>
+          <a className="btn btn-small" href={`/api/mosaic/${mosaic.id}/download`}>Download</a>
+          <button className="btn btn-small btn-primary" onClick={() => goToStore(mosaic)}>Order Print</button>
         </div>
+      </div>
+    </div>
+  );
+}
+
+// ============================================================================
+// STORE PAGE - pick print products for a mosaic
+// ============================================================================
+
+function StorePage({ mosaic, setCurrentPage }) {
+  const cart = useCart();
+  const [products, setProducts] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState(null);
+  const [added, setAdded] = useState(null);
+
+  useEffect(() => {
+    api('/api/products')
+      .then((data) => setProducts(data.products))
+      .catch((e) => setError(e.message))
+      .finally(() => setLoading(false));
+  }, []);
+
+  if (!mosaic) {
+    return (
+      <div className="store-page">
+        <div className="store-container">
+          <p>Pick a mosaic from <button className="link-btn" onClick={() => setCurrentPage('gallery')}>My Mosaics</button> to order prints.</p>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="store-page">
+      <div className="store-container">
+        <h2 className="page-title">Order Prints</h2>
+        <p className="store-subtitle">For mosaic: <strong>{mosaic.title}</strong></p>
+
+        {cart.mosaicId && cart.mosaicId !== mosaic.id && (
+          <div className="notice">
+            Your cart has items for "{cart.mosaicTitle}". Adding a print here will replace them.
+          </div>
+        )}
+
+        {loading && <div className="loading">Loading products...</div>}
+        {error && <div className="error-message">{error}</div>}
+
+        <div className="store-products">
+          {products.map((product) => (
+            <ProductRow
+              key={product.id}
+              product={product}
+              onAdd={(qty) => {
+                cart.addItem(mosaic, product, qty);
+                setAdded(product.id);
+                setTimeout(() => setAdded(null), 1500);
+              }}
+              justAdded={added === product.id}
+            />
+          ))}
+        </div>
+
+        {cart.count > 0 && (
+          <div className="store-footer">
+            <span>{cart.count} item(s) · {money(cart.subtotal)}</span>
+            <button className="btn btn-primary" onClick={() => setCurrentPage('cart')}>
+              Go to Cart
+            </button>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function ProductRow({ product, onAdd, justAdded }) {
+  const [qty, setQty] = useState(1);
+  return (
+    <div className="product-row">
+      <div className="product-row-info">
+        <h3>{product.name}</h3>
+        <p className="product-row-meta">{product.category} · {product.size}</p>
+        {product.description && <p className="product-row-desc">{product.description}</p>}
+      </div>
+      <div className="product-row-price">{money(product.retail_price)}</div>
+      <div className="product-row-actions">
+        <input
+          type="number"
+          min="1"
+          max="99"
+          value={qty}
+          onChange={(e) => setQty(Math.max(1, Math.min(99, Number(e.target.value) || 1)))}
+        />
+        <button className="btn btn-small btn-primary" onClick={() => onAdd(qty)}>
+          {justAdded ? '✓ Added' : 'Add to Cart'}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+// ============================================================================
+// CART PAGE - review items + shipping address, then create order & checkout
+// ============================================================================
+
+const EMPTY_ADDRESS = {
+  name: '',
+  address1: '',
+  address2: '',
+  city: '',
+  state: '',
+  country: 'US',
+  zip: '',
+};
+
+function CartPage({ setCurrentPage, setCheckout }) {
+  const cart = useCart();
+  const [address, setAddress] = useState(EMPTY_ADDRESS);
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState(null);
+
+  const tax = cart.subtotal * 0.08;
+  const shipping = cart.subtotal > 0 ? 10 : 0;
+  const total = cart.subtotal + tax + shipping;
+
+  const setField = (field) => (e) => setAddress((a) => ({ ...a, [field]: e.target.value }));
+
+  const handleCheckout = async (e) => {
+    e.preventDefault();
+    setSubmitting(true);
+    setError(null);
+    try {
+      const orderResp = await api('/api/order', {
+        method: 'POST',
+        body: {
+          mosaic_id: cart.mosaicId,
+          shipping_address: address,
+          items: cart.items.map((i) => ({ product_id: i.productId, quantity: i.quantity })),
+        },
+      });
+      const order = orderResp.order;
+      const checkoutResp = await api(`/api/order/${order.id}/checkout`, { method: 'POST' });
+      setCheckout({ order, clientSecret: checkoutResp.client_secret });
+      setCurrentPage('checkout');
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  if (cart.count === 0) {
+    return (
+      <div className="cart-page">
+        <div className="cart-container">
+          <h2 className="page-title">Your Cart</h2>
+          <div className="empty-state">
+            <p>Your cart is empty.</p>
+            <button className="btn btn-primary" onClick={() => setCurrentPage('gallery')}>
+              Browse My Mosaics
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="cart-page">
+      <div className="cart-container">
+        <h2 className="page-title">Your Cart</h2>
+        <p className="store-subtitle">Prints of <strong>{cart.mosaicTitle}</strong></p>
+
+        <div className="cart-items">
+          {cart.items.map((item) => (
+            <div key={item.productId} className="cart-item">
+              <div className="cart-item-info">
+                <h3>{item.productName}</h3>
+                <p>{money(item.unitPrice)} each</p>
+              </div>
+              <input
+                className="cart-item-qty"
+                type="number"
+                min="0"
+                max="99"
+                value={item.quantity}
+                onChange={(e) => cart.setQuantity(item.productId, Math.max(0, Math.min(99, Number(e.target.value) || 0)))}
+              />
+              <div className="cart-item-total">{money(item.unitPrice * item.quantity)}</div>
+              <button className="link-btn" onClick={() => cart.removeItem(item.productId)}>Remove</button>
+            </div>
+          ))}
+        </div>
+
+        <div className="cart-summary">
+          <div><span>Subtotal</span><span>{money(cart.subtotal)}</span></div>
+          <div><span>Tax (8%)</span><span>{money(tax)}</span></div>
+          <div><span>Shipping</span><span>{money(shipping)}</span></div>
+          <div className="cart-summary-total"><span>Total</span><span>{money(total)}</span></div>
+        </div>
+
+        <form className="address-form" onSubmit={handleCheckout}>
+          <h3>Shipping Address</h3>
+          <div className="form-group">
+            <label>Full Name</label>
+            <input value={address.name} onChange={setField('name')} required />
+          </div>
+          <div className="form-group">
+            <label>Address Line 1</label>
+            <input value={address.address1} onChange={setField('address1')} required />
+          </div>
+          <div className="form-group">
+            <label>Address Line 2 (optional)</label>
+            <input value={address.address2} onChange={setField('address2')} />
+          </div>
+          <div className="settings-grid">
+            <div className="form-group">
+              <label>City</label>
+              <input value={address.city} onChange={setField('city')} required />
+            </div>
+            <div className="form-group">
+              <label>State / Province</label>
+              <input value={address.state} onChange={setField('state')} required />
+            </div>
+          </div>
+          <div className="settings-grid">
+            <div className="form-group">
+              <label>Country Code</label>
+              <input value={address.country} onChange={setField('country')} maxLength={2} required />
+            </div>
+            <div className="form-group">
+              <label>ZIP / Postal Code</label>
+              <input value={address.zip} onChange={setField('zip')} required />
+            </div>
+          </div>
+
+          {error && <div className="error-message">{error}</div>}
+
+          <button type="submit" className="btn btn-primary" disabled={submitting}>
+            {submitting ? 'Preparing checkout...' : `Checkout · ${money(total)}`}
+          </button>
+        </form>
+      </div>
+    </div>
+  );
+}
+
+// ============================================================================
+// CHECKOUT PAGE - Stripe payment
+// ============================================================================
+
+function CheckoutPage({ checkout, stripePromise, setCurrentPage }) {
+  const cart = useCart();
+
+  if (!checkout.clientSecret) {
+    return (
+      <div className="checkout-page">
+        <div className="checkout-container">
+          <h2 className="page-title">Checkout</h2>
+          <div className="error-message">
+            Payment could not be initialized. Please check that Stripe is configured on the server.
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (!stripePromise) {
+    return (
+      <div className="checkout-page">
+        <div className="checkout-container">
+          <h2 className="page-title">Checkout</h2>
+          <div className="error-message">Stripe is not configured. Set STRIPE_PUBLIC_KEY on the server.</div>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="checkout-page">
+      <div className="checkout-container">
+        <h2 className="page-title">Checkout</h2>
+        <div className="cart-summary">
+          <div><span>Order</span><span>#{checkout.order.id.slice(0, 8)}</span></div>
+          <div className="cart-summary-total"><span>Total</span><span>{money(checkout.order.total)}</span></div>
+        </div>
+
+        <Elements stripe={stripePromise} options={{ clientSecret: checkout.clientSecret }}>
+          <PaymentForm
+            order={checkout.order}
+            onSuccess={() => {
+              cart.clear();
+              setCurrentPage('orders');
+            }}
+            onCancel={() => setCurrentPage('cart')}
+          />
+        </Elements>
+      </div>
+    </div>
+  );
+}
+
+function PaymentForm({ order, onSuccess, onCancel }) {
+  const stripe = useStripe();
+  const elements = useElements();
+  const [processing, setProcessing] = useState(false);
+  const [error, setError] = useState(null);
+
+  const handleSubmit = async (e) => {
+    e.preventDefault();
+    if (!stripe || !elements) return;
+
+    setProcessing(true);
+    setError(null);
+
+    const { error: confirmError } = await stripe.confirmPayment({
+      elements,
+      confirmParams: { return_url: window.location.href },
+      redirect: 'if_required',
+    });
+
+    if (confirmError) {
+      setError(confirmError.message);
+      setProcessing(false);
+      return;
+    }
+
+    onSuccess();
+  };
+
+  return (
+    <form className="payment-form" onSubmit={handleSubmit}>
+      <PaymentElement />
+      {error && <div className="error-message">{error}</div>}
+      <div className="form-actions">
+        <button type="button" className="btn btn-secondary" onClick={onCancel} disabled={processing}>
+          Back
+        </button>
+        <button type="submit" className="btn btn-primary" disabled={!stripe || processing}>
+          {processing ? 'Processing...' : `Pay ${money(order.total)}`}
+        </button>
+      </div>
+    </form>
+  );
+}
+
+// ============================================================================
+// ORDERS PAGE - order history
+// ============================================================================
+
+function OrdersPage({ goToStore, setCurrentPage }) {
+  const [orders, setOrders] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState(null);
+
+  useEffect(() => {
+    api('/api/order')
+      .then((data) => setOrders(data.orders))
+      .catch((e) => setError(e.message))
+      .finally(() => setLoading(false));
+  }, []);
+
+  return (
+    <div className="orders-page">
+      <div className="orders-container">
+        <h2 className="page-title">My Orders</h2>
+
+        {loading && <div className="loading">Loading orders...</div>}
+        {error && <div className="error-message">{error}</div>}
+
+        {!loading && orders.length === 0 && (
+          <div className="empty-state">
+            <p>You haven't placed any orders yet.</p>
+            <button className="btn btn-primary" onClick={() => setCurrentPage('gallery')}>
+              Browse My Mosaics
+            </button>
+          </div>
+        )}
+
+        {orders.map((order) => (
+          <div key={order.id} className="order-card">
+            <div className="order-card-header">
+              <span className="order-id">Order #{order.id.slice(0, 8)}</span>
+              <span className={`order-status status-${order.status}`}>{order.status}</span>
+            </div>
+            <p className="order-date">{new Date(order.created_at).toLocaleString()}</p>
+            <ul className="order-items">
+              {order.items.map((item) => (
+                <li key={item.id}>
+                  {item.quantity} × product #{item.product_id} — {money(item.total_price)}
+                </li>
+              ))}
+            </ul>
+            <div className="order-card-footer">
+              <span>Payment: {order.payment_status}</span>
+              <span className="order-total">{money(order.total)}</span>
+            </div>
+          </div>
+        ))}
       </div>
     </div>
   );
@@ -505,18 +1017,10 @@ function LoginPage({ setUser, setCurrentPage }) {
     setError(null);
 
     try {
-      const response = await fetch('/api/auth/login', {
+      const data = await api('/api/auth/login', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ username, password })
+        body: { username, password },
       });
-
-      if (!response.ok) {
-        const data = await response.json();
-        throw new Error(data.error || 'Login failed');
-      }
-
-      const data = await response.json();
       setUser(data.user);
       setCurrentPage('home');
     } catch (err) {
@@ -530,7 +1034,7 @@ function LoginPage({ setUser, setCurrentPage }) {
     <div className="auth-page">
       <div className="auth-form-container">
         <h2>Welcome Back</h2>
-        
+
         <form onSubmit={handleSubmit}>
           <div className="form-group">
             <label>Username</label>
@@ -581,7 +1085,7 @@ function SignupPage({ setUser, setCurrentPage }) {
 
   const handleSubmit = async (e) => {
     e.preventDefault();
-    
+
     if (password !== confirmPassword) {
       setError('Passwords do not match');
       return;
@@ -591,18 +1095,10 @@ function SignupPage({ setUser, setCurrentPage }) {
     setError(null);
 
     try {
-      const response = await fetch('/api/auth/register', {
+      const data = await api('/api/auth/register', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ username, email, password })
+        body: { username, email, password },
       });
-
-      if (!response.ok) {
-        const data = await response.json();
-        throw new Error(data.error || 'Signup failed');
-      }
-
-      const data = await response.json();
       setUser(data.user);
       setCurrentPage('home');
     } catch (err) {
@@ -616,7 +1112,7 @@ function SignupPage({ setUser, setCurrentPage }) {
     <div className="auth-page">
       <div className="auth-form-container">
         <h2>Join MosaicStudio</h2>
-        
+
         <form onSubmit={handleSubmit}>
           <div className="form-group">
             <label>Username</label>
@@ -686,7 +1182,7 @@ function Footer() {
             <h4>MosaicStudio</h4>
             <p>Transform your photos into stunning mosaic art</p>
           </div>
-          
+
           <div className="footer-section">
             <h4>Products</h4>
             <ul>
@@ -695,7 +1191,7 @@ function Footer() {
               <li><a href="#">Framed Art</a></li>
             </ul>
           </div>
-          
+
           <div className="footer-section">
             <h4>Support</h4>
             <ul>
@@ -704,7 +1200,7 @@ function Footer() {
               <li><a href="#">Privacy</a></li>
             </ul>
           </div>
-          
+
           <div className="footer-section">
             <h4>Follow</h4>
             <div className="social-links">
@@ -714,7 +1210,7 @@ function Footer() {
             </div>
           </div>
         </div>
-        
+
         <div className="footer-bottom">
           <p>&copy; 2024 MosaicStudio. All rights reserved.</p>
         </div>
